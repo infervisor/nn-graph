@@ -1,0 +1,320 @@
+//! Ergonomic layer-builder over [`crate::GraphBuilder`].
+//!
+//! Architecture builders (gemma, deepseek, siglip, qwen) all drive this one
+//! helper so the op-emission and weight-naming logic is written once. Every
+//! method returns the [`TensorId`] of its result, so layers compose left to
+//! right.
+
+use crate::dim::SymId;
+use crate::op::{ActKind, EwKind, Op, ReduceKind};
+use crate::{DType, Dim, Graph, GraphBuilder, Shape, TensorId};
+
+pub struct Nn {
+    g: GraphBuilder,
+    /// dtype for activations produced by ops.
+    act_dtype: DType,
+    /// dtype for declared weights.
+    weight_dtype: DType,
+}
+
+impl Nn {
+    pub fn new(act_dtype: DType, weight_dtype: DType) -> Self {
+        Nn {
+            g: GraphBuilder::new(),
+            act_dtype,
+            weight_dtype,
+        }
+    }
+
+    // ---- dims / symbols ----------------------------------------------------
+
+    pub fn sym(&mut self, name: &str) -> Dim {
+        Dim::sym(self.g.symbol(name))
+    }
+
+    pub fn sym_id(&mut self, name: &str) -> SymId {
+        self.g.symbol(name)
+    }
+
+    pub fn shape(&self, dims: impl IntoIterator<Item = Dim>) -> Shape {
+        Shape::new(dims)
+    }
+
+    // ---- sources -----------------------------------------------------------
+
+    pub fn input(&mut self, name: &str, shape: Shape, dtype: DType) -> TensorId {
+        self.g.input(name, shape, dtype)
+    }
+
+    /// A weight tensor with the configured weight dtype.
+    pub fn param(&mut self, name: &str, dims: impl IntoIterator<Item = Dim>) -> TensorId {
+        self.g.weight(name, Shape::new(dims), self.weight_dtype)
+    }
+
+    fn emit(&mut self, op: Op, inputs: Vec<TensorId>) -> TensorId {
+        self.g.op(op, inputs, self.act_dtype)
+    }
+
+    // ---- blocks ------------------------------------------------------------
+
+    /// Open a structural block (one transformer layer / encoder block); all ops
+    /// emitted until [`Nn::end_block`] are tagged with it.
+    pub fn begin_block(&mut self, label: &str) {
+        self.g.begin_block(label);
+    }
+
+    pub fn end_block(&mut self) {
+        self.g.end_block();
+    }
+
+    // ---- layers ------------------------------------------------------------
+
+    /// `y = x · Wᵀ (+ b)`, with `W` named `{name}.weight` of shape `[out, in]`.
+    pub fn linear(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        in_f: i64,
+        out_f: i64,
+        bias: bool,
+    ) -> TensorId {
+        let w = self.param(
+            &format!("{name}.weight"),
+            [Dim::stat(out_f), Dim::stat(in_f)],
+        );
+        let mut inputs = vec![x, w];
+        if bias {
+            inputs.push(self.param(&format!("{name}.bias"), [Dim::stat(out_f)]));
+        }
+        self.emit(
+            Op::Linear {
+                out_features: out_f,
+                bias,
+            },
+            inputs,
+        )
+    }
+
+    pub fn rmsnorm(&mut self, name: &str, x: TensorId, hidden: i64, eps: f32) -> TensorId {
+        let w = self.param(&format!("{name}.weight"), [Dim::stat(hidden)]);
+        self.emit(Op::RmsNorm { eps }, vec![x, w])
+    }
+
+    pub fn layernorm(&mut self, name: &str, x: TensorId, hidden: i64, eps: f32) -> TensorId {
+        let w = self.param(&format!("{name}.weight"), [Dim::stat(hidden)]);
+        let b = self.param(&format!("{name}.bias"), [Dim::stat(hidden)]);
+        self.emit(Op::LayerNorm { eps }, vec![x, w, b])
+    }
+
+    pub fn embedding(&mut self, name: &str, ids: TensorId, vocab: i64, hidden: i64) -> TensorId {
+        let table = self.param(
+            &format!("{name}.weight"),
+            [Dim::stat(vocab), Dim::stat(hidden)],
+        );
+        self.emit(Op::Embedding, vec![ids, table])
+    }
+
+    pub fn act(&mut self, kind: ActKind, x: TensorId) -> TensorId {
+        self.emit(Op::Act(kind), vec![x])
+    }
+
+    pub fn add(&mut self, a: TensorId, b: TensorId) -> TensorId {
+        self.emit(Op::Elementwise(EwKind::Add), vec![a, b])
+    }
+
+    pub fn mul(&mut self, a: TensorId, b: TensorId) -> TensorId {
+        self.emit(Op::Elementwise(EwKind::Mul), vec![a, b])
+    }
+
+    pub fn scale(&mut self, x: TensorId, factor: f32) -> TensorId {
+        self.emit(Op::Scale(factor), vec![x])
+    }
+
+    pub fn rope(&mut self, x: TensorId, dim: u32, theta: f32) -> TensorId {
+        self.emit(Op::Rope { dim, theta }, vec![x])
+    }
+
+    pub fn matmul(&mut self, a: TensorId, b: TensorId) -> TensorId {
+        self.emit(Op::MatMul, vec![a, b])
+    }
+
+    pub fn softmax(&mut self, x: TensorId, axis: i32) -> TensorId {
+        self.emit(Op::Softmax { axis }, vec![x])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        &mut self,
+        q: TensorId,
+        k: TensorId,
+        v: TensorId,
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        causal: bool,
+        sliding_window: Option<u32>,
+        logit_softcap: Option<f32>,
+    ) -> TensorId {
+        self.emit(
+            Op::Attention {
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                causal,
+                sliding_window,
+                logit_softcap,
+            },
+            vec![q, k, v],
+        )
+    }
+
+    pub fn reshape(&mut self, x: TensorId, dims: impl IntoIterator<Item = Dim>) -> TensorId {
+        self.emit(
+            Op::Reshape {
+                shape: Shape::new(dims),
+            },
+            vec![x],
+        )
+    }
+
+    pub fn transpose(&mut self, x: TensorId, perm: Vec<u32>) -> TensorId {
+        self.emit(Op::Transpose { perm }, vec![x])
+    }
+
+    pub fn broadcast(&mut self, x: TensorId, dims: impl IntoIterator<Item = Dim>) -> TensorId {
+        self.emit(
+            Op::Broadcast {
+                shape: Shape::new(dims),
+            },
+            vec![x],
+        )
+    }
+
+    pub fn concat(&mut self, axis: i32, xs: Vec<TensorId>) -> TensorId {
+        self.emit(Op::Concat { axis }, xs)
+    }
+
+    /// Static slice (common case).
+    pub fn slice(&mut self, x: TensorId, axis: i32, start: i64, len: i64) -> TensorId {
+        self.emit(
+            Op::Slice {
+                axis,
+                start: Dim::stat(start),
+                len: Dim::stat(len),
+            },
+            vec![x],
+        )
+    }
+
+    /// Slice with symbolic start/length (e.g. splitting a joint sequence).
+    pub fn slice_dim(&mut self, x: TensorId, axis: i32, start: Dim, len: Dim) -> TensorId {
+        self.emit(Op::Slice { axis, start, len }, vec![x])
+    }
+
+    pub fn reduce(&mut self, x: TensorId, kind: ReduceKind, axis: i32, keepdim: bool) -> TensorId {
+        self.emit(
+            Op::Reduce {
+                kind,
+                axis,
+                keepdim,
+            },
+            vec![x],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        in_c: i64,
+        out_c: i64,
+        kernel: (i64, i64),
+        stride: (u32, u32),
+        padding: (u32, u32),
+        bias: bool,
+    ) -> TensorId {
+        let w = self.param(
+            &format!("{name}.weight"),
+            [
+                Dim::stat(out_c),
+                Dim::stat(in_c),
+                Dim::stat(kernel.0),
+                Dim::stat(kernel.1),
+            ],
+        );
+        let mut inputs = vec![x, w];
+        if bias {
+            inputs.push(self.param(&format!("{name}.bias"), [Dim::stat(out_c)]));
+        }
+        self.emit(Op::Conv2d { stride, padding }, inputs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        in_c: i64,
+        out_c: i64,
+        kernel: (i64, i64, i64),
+        stride: (u32, u32, u32),
+        padding: (u32, u32, u32),
+        bias: bool,
+    ) -> TensorId {
+        let w = self.param(
+            &format!("{name}.weight"),
+            [
+                Dim::stat(out_c),
+                Dim::stat(in_c),
+                Dim::stat(kernel.0),
+                Dim::stat(kernel.1),
+                Dim::stat(kernel.2),
+            ],
+        );
+        let mut inputs = vec![x, w];
+        if bias {
+            inputs.push(self.param(&format!("{name}.bias"), [Dim::stat(out_c)]));
+        }
+        self.emit(Op::Conv3d { stride, padding }, inputs)
+    }
+
+    pub fn groupnorm(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        channels: i64,
+        groups: u32,
+        eps: f32,
+    ) -> TensorId {
+        let w = self.param(&format!("{name}.weight"), [Dim::stat(channels)]);
+        let b = self.param(&format!("{name}.bias"), [Dim::stat(channels)]);
+        self.emit(Op::GroupNorm { groups, eps }, vec![x, w, b])
+    }
+
+    /// MoE gate producing per-token expert logits `[.., num_experts]`.
+    pub fn moe_router(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        hidden: i64,
+        num_experts: u32,
+        top_k: u32,
+    ) -> TensorId {
+        let w = self.param(
+            &format!("{name}.weight"),
+            [Dim::stat(num_experts as i64), Dim::stat(hidden)],
+        );
+        self.emit(Op::MoeRouter { num_experts, top_k }, vec![x, w])
+    }
+
+    // ---- finish ------------------------------------------------------------
+
+    pub fn mark_output(&mut self, id: TensorId) {
+        self.g.output(id);
+    }
+
+    pub fn finish(self) -> Graph {
+        self.g.finish()
+    }
+}

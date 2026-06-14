@@ -1,0 +1,30 @@
+[package]
+name = "nn-graph"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Symbolic neural-network operator graph IR: build full graphs, infer shapes with batch/resolution params, and enumerate per-op weights"
+repository = "https://github.com/infervisor/nn-graph"
+
+[features]
+# `models` bundles the network definitions (architecture builders + HF config
+# parsing). Off ⇒ a pure, serde-free operator-graph IR.
+default = ["models"]
+models = ["dep:serde", "dep:serde_json"]
+# `cli` builds the `nn-infer` shape-inspection binary (resolves an HF slug).
+# Uses ureq directly: hf-hub 0.3 mishandles HuggingFace's relative redirect
+# Location headers (RelativeUrlWithoutBase), which breaks every fetch.
+cli = ["models", "dep:ureq", "dep:clap"]
+
+[dependencies]
+smallvec = { version = "1", features = ["union"] }
+thiserror = "2"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+ureq = { version = "2", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+
+[[bin]]
+name = "nn-infer"
+path = "src/bin/nn_infer.rs"
+required-features = ["cli"]

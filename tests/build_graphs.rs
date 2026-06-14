@@ -1,0 +1,349 @@
+//! End-to-end: parse a `config.json`, build the symbolic operator graph, run
+//! shape inference, and assert the output shapes for each model family.
+//!
+//! Configs are scaled-down (few layers) but structurally faithful so the tests
+//! run fast while still exercising every op path.
+
+use nn_graph::graph::Origin;
+use nn_graph::models::{build_from_config_json, build_from_config_json_at, ShapeBucket};
+use nn_graph::Graph;
+
+/// All node-produced tensors must have an inferred shape.
+fn assert_fully_inferred(g: &Graph) {
+    for (i, t) in g.tensors.iter().enumerate() {
+        if matches!(t.origin, Origin::Node(_)) {
+            assert!(
+                t.shape.is_some(),
+                "tensor {i} (node output) has no inferred shape"
+            );
+        }
+    }
+}
+
+fn output_shape_str(g: &Graph) -> String {
+    let out = *g.outputs.last().expect("graph has an output");
+    let shape = g.tensor(out).shape.clone().expect("output shape inferred");
+    shape.display_with(&g.syms)
+}
+
+#[test]
+fn gemma_decoder() {
+    let cfg = r#"{
+        "model_type": "gemma3",
+        "vocab_size": 1000,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "sliding_window": 512,
+        "sliding_window_pattern": 2,
+        "query_pre_attn_scalar": 256.0,
+        "use_qk_norm": true,
+        "torch_dtype": "bfloat16"
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma");
+    assert_fully_inferred(&g);
+
+    // Output: logits [B, S, vocab].
+    assert_eq!(output_shape_str(&g), "[B, S, 1000]");
+
+    // One attention op per layer.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. })),
+        4
+    );
+
+    // Alternating local/global with pattern=2: layers 1,3 global (no window),
+    // layers 0,2 local (window). Check at least one of each appears.
+    let windows: Vec<Option<u32>> = g
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            nn_graph::Op::Attention { sliding_window, .. } => Some(sliding_window),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        windows.contains(&Some(512)),
+        "expected a local (windowed) layer"
+    );
+    assert!(windows.contains(&None), "expected a global layer");
+}
+
+#[test]
+fn deepseek_mla_moe() {
+    let cfg = r#"{
+        "model_type": "deepseek_v3",
+        "vocab_size": 1000,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "q_lora_rank": 96,
+        "kv_lora_rank": 64,
+        "qk_rope_head_dim": 16,
+        "qk_nope_head_dim": 32,
+        "v_head_dim": 32,
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "first_k_dense_replace": 1,
+        "torch_dtype": "bfloat16"
+    }"#;
+    let g = build_from_config_json(cfg).expect("build deepseek");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 1000]");
+
+    // first_k_dense_replace=1 ⇒ layers 1,2 are MoE ⇒ 2 routers.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        2
+    );
+    // MLA broadcast of the shared rotary key appears once per layer.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Broadcast { .. })),
+        3
+    );
+}
+
+#[test]
+fn deepseek_without_q_lora() {
+    // q_lora_rank = 0 exercises the direct q_proj path.
+    let cfg = r#"{
+        "model_type": "deepseek_v2",
+        "vocab_size": 500,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "q_lora_rank": 0,
+        "kv_lora_rank": 32,
+        "qk_rope_head_dim": 8,
+        "qk_nope_head_dim": 16,
+        "v_head_dim": 16,
+        "n_routed_experts": 4,
+        "n_shared_experts": 0,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 64,
+        "first_k_dense_replace": 1
+    }"#;
+    let g = build_from_config_json(cfg).expect("build deepseek-lite");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 500]");
+}
+
+#[test]
+fn siglip_vision() {
+    let cfg = r#"{
+        "model_type": "siglip_vision_model",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "num_channels": 3,
+        "image_size": 32,
+        "patch_size": 16,
+        "layer_norm_eps": 1e-6,
+        "hidden_act": "gelu_pytorch_tanh"
+    }"#;
+    let g = build_from_config_json(cfg).expect("build siglip");
+    assert_fully_inferred(&g);
+
+    // Pooled image embedding: [B, hidden].
+    assert_eq!(output_shape_str(&g), "[B, 64]");
+    // 2x2 = 4 patches; one conv patch-embed.
+    assert_eq!(g.count_ops(|o| matches!(o, nn_graph::Op::Conv2d { .. })), 1);
+}
+
+#[test]
+fn qwen_vl_vision() {
+    let cfg = r#"{
+        "model_type": "qwen2_5_vl",
+        "vision_config": {
+            "depth": 2,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_heads": 4,
+            "in_channels": 3,
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "out_hidden_size": 128
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build qwen-vl");
+    assert_fully_inferred(&g);
+
+    // Merged-token output: [Pm, out_hidden].
+    assert_eq!(output_shape_str(&g), "[Pm, 128]");
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. })),
+        2
+    );
+}
+
+#[test]
+fn gemma4_unified_per_layer_attention() {
+    // Gemma 4 specifics: layer_types drive local/global; global layers use a
+    // larger head_dim and fewer KV heads; K==V projection; partial RoPE.
+    let cfg = r#"{
+        "model_type": "gemma4_unified",
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "vocab_size": 1000,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_global_key_value_heads": 1,
+            "head_dim": 64,
+            "global_head_dim": 128,
+            "attention_k_eq_v": true,
+            "rms_norm_eps": 1e-6,
+            "sliding_window": 512,
+            "layer_types": ["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+            "rope_parameters": {
+                "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0},
+                "sliding_attention": {"rope_theta": 10000.0}
+            }
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma4");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 1000]");
+
+    // Per-layer head dims: global layer uses 128, sliding layers use 64.
+    let head_dims: Vec<u32> = g
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            nn_graph::Op::Attention { head_dim, .. } => Some(head_dim),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(head_dims, vec![64, 64, 128, 64]);
+}
+
+#[test]
+fn qwen_image_vae_encoder() {
+    let cfg = r#"{
+        "_class_name": "AutoencoderKLQwenImage",
+        "base_dim": 32,
+        "dim_mult": [1, 2, 4, 4],
+        "num_res_blocks": 1,
+        "z_dim": 16,
+        "temperal_downsample": [false, true, true]
+    }"#;
+    // Compile at a 256x256 bucket: 256 → 8x downsample → 32 latent.
+    let g =
+        build_from_config_json_at(cfg, &ShapeBucket::square(256)).expect("build qwen-image vae");
+    assert_fully_inferred(&g);
+
+    // output 2*z_dim = 32 channels; T stays 1.
+    assert_eq!(output_shape_str(&g), "[B, 32, 1, 32, 32]");
+    assert!(g.count_ops(|o| matches!(o, nn_graph::Op::Conv3d { .. })) >= 4);
+
+    // A different resolution bucket compiles a different latent grid.
+    let g512 = build_from_config_json_at(cfg, &ShapeBucket::square(512)).expect("build vae 512");
+    assert_eq!(output_shape_str(&g512), "[B, 32, 1, 64, 64]");
+}
+
+#[test]
+fn qwen_image_dit_mmdit() {
+    let cfg = r#"{
+        "_class_name": "QwenImageTransformer2DModel",
+        "num_layers": 2,
+        "num_attention_heads": 4,
+        "attention_head_dim": 32,
+        "in_channels": 64,
+        "out_channels": 16,
+        "patch_size": 2,
+        "joint_attention_dim": 128,
+        "pooled_projection_dim": 64,
+        "axes_dims_rope": [8, 12, 12],
+        "guidance_embeds": false
+    }"#;
+    // Compile at 512x512: latent 512/8 = 64, patches 64/2 = 32/side ⇒ N = 1024.
+    let g =
+        build_from_config_json_at(cfg, &ShapeBucket::square(512)).expect("build qwen-image dit");
+    assert_fully_inferred(&g);
+
+    // proj_out → patch² * out_channels = 4 * 16 = 64.
+    assert_eq!(output_shape_str(&g), "[B, 1024, 64]");
+    // Joint attention: one attention op per layer.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. })),
+        2
+    );
+
+    // Different bucket ⇒ different token count.
+    let g256 = build_from_config_json_at(cfg, &ShapeBucket::square(256)).expect("dit 256");
+    assert_eq!(output_shape_str(&g256), "[B, 256, 64]");
+}
+
+#[test]
+fn unknown_architecture_errors() {
+    let cfg = r#"{ "model_type": "llama" }"#;
+    assert!(build_from_config_json(cfg).is_err());
+}
+
+#[test]
+fn gemma1_rejected() {
+    let cfg = r#"{ "model_type": "gemma", "vocab_size": 1000 }"#;
+    let err = build_from_config_json(cfg).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("only Gemma 3/4"), "expected Gemma1 rejection, got: {msg}");
+}
+
+#[test]
+fn gemma2_rejected() {
+    let cfg = r#"{ "model_type": "gemma2", "vocab_size": 1000 }"#;
+    let err = build_from_config_json(cfg).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("only Gemma 3/4"), "expected Gemma2 rejection, got: {msg}");
+}
+
+#[test]
+fn qwen2_vl_rejected() {
+    let cfg = r#"{ "model_type": "qwen2_vl", "vision_config": {} }"#;
+    let err = build_from_config_json(cfg).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("only Qwen2.5-VL"), "expected Qwen2-VL rejection, got: {msg}");
+}
+
+#[test]
+fn qwen_vl_merger_uses_gelu() {
+    // Verify the merger activation is Gelu (not GeluTanh).
+    let cfg = r#"{
+        "model_type": "qwen2_5_vl",
+        "vision_config": {
+            "depth": 1,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_heads": 4,
+            "in_channels": 3,
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "out_hidden_size": 128
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build qwen2.5-vl");
+    assert_fully_inferred(&g);
+
+    // The merger MLP uses one Gelu activation.
+    let gelu_count = g.count_ops(|o| matches!(o, nn_graph::Op::Act(nn_graph::ActKind::Gelu)));
+    assert!(gelu_count >= 1, "expected at least one Gelu op in merger, found {gelu_count}");
+    // No GeluTanh should appear (the vision blocks use Silu, not GeluTanh).
+    let gelu_tanh_count =
+        g.count_ops(|o| matches!(o, nn_graph::Op::Act(nn_graph::ActKind::GeluTanh)));
+    assert_eq!(gelu_tanh_count, 0, "unexpected GeluTanh op found");
+}

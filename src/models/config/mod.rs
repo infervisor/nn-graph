@@ -1,0 +1,152 @@
+//! HuggingFace `config.json` parsing and architecture detection.
+//!
+//! Configs are parsed leniently: we read into `serde_json::Value`, detect the
+//! architecture from `model_type` / `architectures`, descend into the relevant
+//! sub-config (`text_config` / `vision_config`) for multimodal checkpoints, and
+//! then deserialize into a typed per-architecture struct. Unknown fields are
+//! ignored and missing fields fall back to architecture defaults.
+
+mod deepseek;
+mod gemma;
+mod qwen_image_dit;
+mod qwen_image_vae;
+mod qwen_vl;
+mod siglip;
+
+pub use deepseek::DeepSeekConfig;
+pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
+pub use qwen_image_dit::QwenImageDitConfig;
+pub use qwen_image_vae::QwenImageVaeConfig;
+pub use qwen_vl::QwenVlVisionConfig;
+pub use siglip::SiglipConfig;
+
+use crate::DType;
+
+#[derive(thiserror::Error, Debug)]
+pub enum ConfigError {
+    #[error("invalid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("could not determine architecture (no recognized model_type/architectures)")]
+    UnknownArch,
+    #[error("unsupported architecture: {0}")]
+    Unsupported(String),
+}
+
+/// Parsed, typed model configuration, tagged by family.
+#[derive(Debug, Clone)]
+pub enum ModelConfig {
+    Gemma(GemmaConfig),
+    DeepSeek(DeepSeekConfig),
+    Siglip(SiglipConfig),
+    QwenVl(QwenVlVisionConfig),
+    QwenImageDit(QwenImageDitConfig),
+    QwenImageVae(QwenImageVaeConfig),
+}
+
+impl ModelConfig {
+    pub fn from_json(s: &str) -> Result<ModelConfig, ConfigError> {
+        let v: serde_json::Value = serde_json::from_str(s)?;
+
+        // Diffusers component configs identify by `_class_name`, not model_type.
+        if let Some(cls) = v.get("_class_name").and_then(|c| c.as_str()) {
+            match cls {
+                "QwenImageTransformer2DModel" => {
+                    return Ok(ModelConfig::QwenImageDit(serde_json::from_value(v)?))
+                }
+                "AutoencoderKLQwenImage" => {
+                    return Ok(ModelConfig::QwenImageVae(serde_json::from_value(v)?))
+                }
+                _ => {}
+            }
+        }
+
+        let mt = model_type(&v).ok_or(ConfigError::UnknownArch)?;
+        match mt.as_str() {
+            // Only Gemma 3/4 are supported (the 4-norm residual block layout).
+            // Gemma 1/2 have a different 2-norm layout and are not modeled.
+            "gemma" | "gemma2" => {
+                Err(ConfigError::Unsupported(format!(
+                    "{} (only Gemma 3/4 are supported)", mt
+                )))
+            }
+            "gemma3"
+            | "gemma3_text"
+            | "gemma4"
+            | "gemma4_text"
+            | "gemma4_unified"
+            | "gemma4_unified_text" => {
+                // Gemma3/4 multimodal nests the decoder under `text_config`.
+                let sub = sub_config(&v, "text_config");
+                Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+            }
+            "deepseek" | "deepseek_v2" | "deepseek_v3" => {
+                Ok(ModelConfig::DeepSeek(serde_json::from_value(v)?))
+            }
+            "siglip" | "siglip_vision_model" => {
+                let sub = sub_config(&v, "vision_config");
+                Ok(ModelConfig::Siglip(serde_json::from_value(sub)?))
+            }
+            // Only Qwen2.5-VL is supported (gated SiLU MLP). Qwen2-VL uses a
+            // different non-gated MLP architecture (fc1→QuickGELU→fc2).
+            "qwen2_vl" | "qwen2vl" => {
+                Err(ConfigError::Unsupported(format!(
+                    "{} (only Qwen2.5-VL is supported)", mt
+                )))
+            }
+            "qwen2_5_vl" => {
+                let sub = sub_config(&v, "vision_config");
+                Ok(ModelConfig::QwenVl(serde_json::from_value(sub)?))
+            }
+            other => Err(ConfigError::Unsupported(other.to_string())),
+        }
+    }
+}
+
+/// Determine the model_type, falling back to mapping known `architectures`.
+fn model_type(v: &serde_json::Value) -> Option<String> {
+    if let Some(mt) = v.get("model_type").and_then(|m| m.as_str()) {
+        return Some(mt.to_string());
+    }
+    let arch = v
+        .get("architectures")
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|a| a.as_str())?;
+    let mapped = match arch {
+        a if a.starts_with("Gemma") => "gemma3",
+        a if a.starts_with("DeepseekV3") || a.starts_with("DeepseekV2") => "deepseek_v3",
+        a if a.starts_with("Siglip") => "siglip",
+        a if a.starts_with("Qwen2_5_VL") => "qwen2_5_vl",
+        a if a.starts_with("Qwen2VL") => "qwen2_vl",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
+/// Return `v[key]` if present (a nested sub-config), else `v` itself. Newer
+/// multimodal configs put `dtype` at the top level, so inherit it into the
+/// sub-config when the sub-config doesn't carry its own.
+fn sub_config(v: &serde_json::Value, key: &str) -> serde_json::Value {
+    let mut sub = v.get(key).cloned().unwrap_or_else(|| v.clone());
+    if let serde_json::Value::Object(map) = &mut sub {
+        if !map.contains_key("dtype") && !map.contains_key("torch_dtype") {
+            for k in ["dtype", "torch_dtype"] {
+                if let Some(dt) = v.get(k) {
+                    map.insert("torch_dtype".to_string(), dt.clone());
+                    break;
+                }
+            }
+        }
+    }
+    sub
+}
+
+/// Parse a torch dtype string into our [`DType`]; defaults to bf16.
+pub fn parse_dtype(s: Option<&str>) -> DType {
+    match s {
+        Some("float16") | Some("fp16") | Some("half") => DType::F16,
+        Some("float32") | Some("fp32") => DType::F32,
+        Some("float8_e4m3fn") => DType::F8E4M3,
+        _ => DType::BF16,
+    }
+}

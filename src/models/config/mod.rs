@@ -8,6 +8,7 @@
 
 mod deepseek;
 mod gemma;
+mod llama;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -15,6 +16,7 @@ mod siglip;
 
 pub use deepseek::DeepSeekConfig;
 pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
+pub use llama::LlamaConfig;
 pub use qwen_image_dit::QwenImageDitConfig;
 pub use qwen_image_vae::QwenImageVaeConfig;
 pub use qwen_vl::QwenVlVisionConfig;
@@ -36,6 +38,7 @@ pub enum ConfigError {
 #[derive(Debug, Clone)]
 pub enum ModelConfig {
     Gemma(GemmaConfig),
+    Llama(LlamaConfig),
     DeepSeek(DeepSeekConfig),
     Siglip(SiglipConfig),
     QwenVl(QwenVlVisionConfig),
@@ -78,6 +81,9 @@ impl ModelConfig {
                 // Gemma3/4 multimodal nests the decoder under `text_config`.
                 let sub = sub_config(&v, "text_config");
                 Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+            }
+            "llama" | "mistral" | "codellama" => {
+                Ok(ModelConfig::Llama(serde_json::from_value(v)?))
             }
             "deepseek" | "deepseek_v2" | "deepseek_v3" => {
                 Ok(ModelConfig::DeepSeek(serde_json::from_value(v)?))

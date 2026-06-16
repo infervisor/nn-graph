@@ -11,6 +11,7 @@ pub mod config;
 
 mod deepseek;
 mod gemma;
+mod llama;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -58,6 +59,7 @@ impl Default for ShapeBucket {
 pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, BuildError> {
     let mut graph = match cfg {
         ModelConfig::Gemma(c) => gemma::build(c),
+        ModelConfig::Llama(c) => llama::build(c),
         ModelConfig::DeepSeek(c) => deepseek::build(c),
         ModelConfig::Siglip(c) => siglip::build(c),
         ModelConfig::QwenVl(c) => qwen_vl::build(c),

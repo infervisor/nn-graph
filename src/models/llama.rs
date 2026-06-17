@@ -66,9 +66,18 @@ fn attention(
     let v = nn.linear(&format!("{prefix}.self_attn.v_proj"), x, h, kv_dim, false);
 
     // Split heads: [B, S, n*hd] -> [B, S, n, hd].
-    let q = nn.reshape(q, [b.clone(), s.clone(), Dim::stat(nh as i64), Dim::stat(hd)]);
-    let k = nn.reshape(k, [b.clone(), s.clone(), Dim::stat(nkv as i64), Dim::stat(hd)]);
-    let v = nn.reshape(v, [b.clone(), s.clone(), Dim::stat(nkv as i64), Dim::stat(hd)]);
+    let q = nn.reshape(
+        q,
+        [b.clone(), s.clone(), Dim::stat(nh as i64), Dim::stat(hd)],
+    );
+    let k = nn.reshape(
+        k,
+        [b.clone(), s.clone(), Dim::stat(nkv as i64), Dim::stat(hd)],
+    );
+    let v = nn.reshape(
+        v,
+        [b.clone(), s.clone(), Dim::stat(nkv as i64), Dim::stat(hd)],
+    );
 
     // RoPE over the full head_dim.
     let q = nn.rope(q, hd as u32, cfg.rope_theta);
@@ -77,7 +86,13 @@ fn attention(
     let attn = nn.attention(q, k, v, nh, nkv, hd as u32, true, None, None);
 
     let merged = nn.reshape(attn, [b.clone(), s.clone(), Dim::stat(q_dim)]);
-    nn.linear(&format!("{prefix}.self_attn.o_proj"), merged, q_dim, h, false)
+    nn.linear(
+        &format!("{prefix}.self_attn.o_proj"),
+        merged,
+        q_dim,
+        h,
+        false,
+    )
 }
 
 /// SwiGLU MLP: `down(silu(gate(x)) * up(x))`.

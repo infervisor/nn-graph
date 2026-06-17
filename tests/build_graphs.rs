@@ -300,7 +300,10 @@ fn gemma1_rejected() {
     let cfg = r#"{ "model_type": "gemma", "vocab_size": 1000 }"#;
     let err = build_from_config_json(cfg).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("only Gemma 3/4"), "expected Gemma1 rejection, got: {msg}");
+    assert!(
+        msg.contains("only Gemma 3/4"),
+        "expected Gemma1 rejection, got: {msg}"
+    );
 }
 
 #[test]
@@ -308,7 +311,10 @@ fn gemma2_rejected() {
     let cfg = r#"{ "model_type": "gemma2", "vocab_size": 1000 }"#;
     let err = build_from_config_json(cfg).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("only Gemma 3/4"), "expected Gemma2 rejection, got: {msg}");
+    assert!(
+        msg.contains("only Gemma 3/4"),
+        "expected Gemma2 rejection, got: {msg}"
+    );
 }
 
 #[test]
@@ -316,7 +322,10 @@ fn qwen2_vl_rejected() {
     let cfg = r#"{ "model_type": "qwen2_vl", "vision_config": {} }"#;
     let err = build_from_config_json(cfg).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("only Qwen2.5-VL"), "expected Qwen2-VL rejection, got: {msg}");
+    assert!(
+        msg.contains("only Qwen2.5-VL"),
+        "expected Qwen2-VL rejection, got: {msg}"
+    );
 }
 
 #[test]
@@ -341,7 +350,10 @@ fn qwen_vl_merger_uses_gelu() {
 
     // The merger MLP uses one Gelu activation.
     let gelu_count = g.count_ops(|o| matches!(o, nn_graph::Op::Act(nn_graph::ActKind::Gelu)));
-    assert!(gelu_count >= 1, "expected at least one Gelu op in merger, found {gelu_count}");
+    assert!(
+        gelu_count >= 1,
+        "expected at least one Gelu op in merger, found {gelu_count}"
+    );
     // No GeluTanh should appear (the vision blocks use Silu, not GeluTanh).
     let gelu_tanh_count =
         g.count_ops(|o| matches!(o, nn_graph::Op::Act(nn_graph::ActKind::GeluTanh)));

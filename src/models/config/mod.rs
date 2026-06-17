@@ -67,11 +67,10 @@ impl ModelConfig {
         match mt.as_str() {
             // Only Gemma 3/4 are supported (the 4-norm residual block layout).
             // Gemma 1/2 have a different 2-norm layout and are not modeled.
-            "gemma" | "gemma2" => {
-                Err(ConfigError::Unsupported(format!(
-                    "{} (only Gemma 3/4 are supported)", mt
-                )))
-            }
+            "gemma" | "gemma2" => Err(ConfigError::Unsupported(format!(
+                "{} (only Gemma 3/4 are supported)",
+                mt
+            ))),
             "gemma3"
             | "gemma3_text"
             | "gemma4"
@@ -82,9 +81,7 @@ impl ModelConfig {
                 let sub = sub_config(&v, "text_config");
                 Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
             }
-            "llama" | "mistral" | "codellama" => {
-                Ok(ModelConfig::Llama(serde_json::from_value(v)?))
-            }
+            "llama" | "mistral" | "codellama" => Ok(ModelConfig::Llama(serde_json::from_value(v)?)),
             "deepseek" | "deepseek_v2" | "deepseek_v3" => {
                 Ok(ModelConfig::DeepSeek(serde_json::from_value(v)?))
             }
@@ -94,11 +91,10 @@ impl ModelConfig {
             }
             // Only Qwen2.5-VL is supported (gated SiLU MLP). Qwen2-VL uses a
             // different non-gated MLP architecture (fc1→QuickGELU→fc2).
-            "qwen2_vl" | "qwen2vl" => {
-                Err(ConfigError::Unsupported(format!(
-                    "{} (only Qwen2.5-VL is supported)", mt
-                )))
-            }
+            "qwen2_vl" | "qwen2vl" => Err(ConfigError::Unsupported(format!(
+                "{} (only Qwen2.5-VL is supported)",
+                mt
+            ))),
             "qwen2_5_vl" => {
                 let sub = sub_config(&v, "vision_config");
                 Ok(ModelConfig::QwenVl(serde_json::from_value(sub)?))

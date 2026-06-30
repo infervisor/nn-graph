@@ -112,6 +112,8 @@ fn run(args: Args) -> Result<(), String> {
 fn family(cfg: &ModelConfig) -> &'static str {
     match cfg {
         ModelConfig::Gemma(_) => "Gemma",
+        ModelConfig::Gemma4Multimodal(_) => "Gemma4 Multimodal",
+        ModelConfig::Llama(_) => "Llama",
         ModelConfig::DeepSeek(_) => "DeepSeek",
         ModelConfig::Siglip(_) => "SigLIP",
         ModelConfig::QwenVl(_) => "Qwen-VL vision",

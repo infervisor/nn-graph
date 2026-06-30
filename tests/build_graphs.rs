@@ -290,6 +290,287 @@ fn qwen_image_dit_mmdit() {
 }
 
 #[test]
+fn gemma4_multimodal_dense() {
+    // Full multimodal Gemma 4: vision encoder + projector + text decoder.
+    let cfg = r#"{
+        "model_type": "gemma4_unified",
+        "vision_config": {
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_channels": 3,
+            "image_size": 56,
+            "patch_size": 14,
+            "layer_norm_eps": 1e-6,
+            "hidden_act": "gelu_pytorch_tanh"
+        },
+        "mm_input_projection_config": {
+            "input_size": 64,
+            "output_size": 128
+        },
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "vocab_size": 500,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "attention_k_eq_v": true,
+            "use_qk_norm": true,
+            "query_pre_attn_scalar": 32.0,
+            "sliding_window": 512,
+            "layer_types": ["sliding_attention", "full_attention"]
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma4 multimodal");
+    assert_fully_inferred(&g);
+
+    // Vision: 56/14 = 4 patches per side → 16 patches total.
+    // Combined output: logits [B, 16+S, 500] (image tokens + text tokens).
+    let out_str = output_shape_str(&g);
+    assert!(
+        out_str.contains("500"),
+        "expected vocab dim 500 in output, got: {out_str}"
+    );
+
+    // Vision encoder has 2 attention layers (non-causal).
+    // Text decoder has 2 attention layers (causal).
+    let attn_count = g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. }));
+    assert_eq!(attn_count, 4, "expected 4 attention ops (2 vision + 2 text)");
+
+    // One conv2d for patch embedding.
+    assert_eq!(g.count_ops(|o| matches!(o, nn_graph::Op::Conv2d { .. })), 1);
+
+    // No MoE routers (dense model).
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        0
+    );
+}
+
+#[test]
+fn gemma4_multimodal_moe() {
+    // Multimodal with MoE text decoder.
+    let cfg = r#"{
+        "model_type": "gemma4_unified",
+        "vision_config": {
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_channels": 3,
+            "image_size": 28,
+            "patch_size": 14,
+            "layer_norm_eps": 1e-6,
+            "hidden_act": "gelu_pytorch_tanh"
+        },
+        "mm_input_projection_config": {
+            "input_size": 64,
+            "output_size": 128
+        },
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "vocab_size": 500,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "attention_k_eq_v": true,
+            "use_qk_norm": true,
+            "num_local_experts": 4,
+            "num_experts_per_tok": 1,
+            "layer_types": ["moe_sliding_attention", "full_attention"],
+            "sliding_window": 256
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma4 multimodal moe");
+    assert_fully_inferred(&g);
+
+    // 1 MoE layer ⇒ 1 router.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        1
+    );
+    // Vision (1 layer) + text (2 layers) = 3 attention ops.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. })),
+        3
+    );
+}
+
+#[test]
+fn gemma4_moe_sparse() {
+    // Gemma 4 MoE (gemma-4-26B-A4B style): some layers use MoE FFN, others dense.
+    // Uses `moe_sliding_attention` / `moe_full_attention` in layer_types.
+    let cfg = r#"{
+        "model_type": "gemma4_unified_text",
+        "vocab_size": 1000,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "num_global_key_value_heads": 4,
+        "global_head_dim": 128,
+        "attention_k_eq_v": true,
+        "use_qk_norm": true,
+        "query_pre_attn_scalar": 128.0,
+        "sliding_window": 512,
+        "num_local_experts": 8,
+        "num_experts_per_tok": 2,
+        "layer_types": [
+            "sliding_attention",
+            "moe_sliding_attention",
+            "full_attention",
+            "moe_full_attention"
+        ],
+        "rope_parameters": {
+            "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+            "sliding_attention": {"rope_theta": 10000.0}
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma4 moe");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 1000]");
+
+    // 2 out of 4 layers are MoE ⇒ 2 routers.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        2
+    );
+    // All 4 layers still have attention.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. })),
+        4
+    );
+    // Per-layer head dims: sliding layers use 64, global layers use 128.
+    let head_dims: Vec<u32> = g
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            nn_graph::Op::Attention { head_dim, .. } => Some(head_dim),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(head_dims, vec![64, 64, 128, 128]);
+}
+
+#[test]
+fn gemma4_moe_all_layers() {
+    // All layers MoE (simpler variant: no layer_types, all layers become MoE).
+    let cfg = r#"{
+        "model_type": "gemma4_unified_text",
+        "vocab_size": 500,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "attention_k_eq_v": true,
+        "use_qk_norm": true,
+        "num_local_experts": 4,
+        "num_experts_per_tok": 1,
+        "sliding_window_pattern": 1
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma4 all-moe");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 500]");
+
+    // Both layers are MoE ⇒ 2 routers.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        2
+    );
+}
+
+#[test]
+fn gemma4_31b_dense_structure() {
+    // Scaled-down version of gemma-4-31B-it (dense, multimodal top-level with text_config).
+    let cfg = r#"{
+        "model_type": "gemma4_unified",
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "vocab_size": 1000,
+            "hidden_size": 512,
+            "intermediate_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 64,
+            "num_global_key_value_heads": 8,
+            "global_head_dim": 128,
+            "attention_k_eq_v": true,
+            "use_qk_norm": true,
+            "query_pre_attn_scalar": 128.0,
+            "sliding_window": 512,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "rope_parameters": {
+                "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+                "sliding_attention": {"rope_theta": 10000.0}
+            }
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma4-31b-like");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 1000]");
+
+    // No MoE routers (dense model).
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        0
+    );
+    // 4 attention layers.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. })),
+        4
+    );
+}
+
+#[test]
+fn gemma4_12b_dense_structure() {
+    // Scaled-down version of gemma-4-12B-it.
+    let cfg = r#"{
+        "model_type": "gemma4_unified",
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "vocab_size": 800,
+            "hidden_size": 384,
+            "intermediate_size": 1536,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 3,
+            "head_dim": 64,
+            "num_global_key_value_heads": 6,
+            "global_head_dim": 128,
+            "attention_k_eq_v": true,
+            "use_qk_norm": true,
+            "query_pre_attn_scalar": 128.0,
+            "sliding_window": 512,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention"],
+            "rope_parameters": {
+                "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+                "sliding_attention": {"rope_theta": 10000.0}
+            }
+        }
+    }"#;
+    let g = build_from_config_json(cfg).expect("build gemma4-12b-like");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 800]");
+
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        0
+    );
+}
+
+#[test]
 fn unknown_architecture_errors() {
     let cfg = r#"{ "model_type": "llama" }"#;
     assert!(build_from_config_json(cfg).is_err());

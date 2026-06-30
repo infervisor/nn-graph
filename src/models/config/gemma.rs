@@ -40,6 +40,12 @@ pub struct GemmaConfig {
     pub attention_k_eq_v: bool,
     /// Per-layer-type RoPE (theta + partial rotary factor).
     pub rope_parameters: Option<RopeParameters>,
+
+    // --- Gemma 4 MoE (gemma-4-26B-A4B) additions ---
+    /// Number of routed experts per MoE layer. 0 ⇒ dense (no MoE).
+    pub num_local_experts: u32,
+    /// Number of experts activated per token (top-k routing).
+    pub num_experts_per_tok: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,15 +93,37 @@ impl Default for GemmaConfig {
             num_global_key_value_heads: 0,
             attention_k_eq_v: false,
             rope_parameters: None,
+            num_local_experts: 0,
+            num_experts_per_tok: 0,
         }
     }
 }
 
 impl GemmaConfig {
+    /// Whether this model uses Mixture-of-Experts.
+    pub fn is_moe(&self) -> bool {
+        self.num_local_experts > 0
+    }
+
+    /// Whether layer `i` uses MoE FFN. In Gemma 4 MoE variants, `layer_types`
+    /// contains entries like `"moe_sliding_attention"` or `"moe_full_attention"`
+    /// for MoE layers. If `layer_types` doesn't encode MoE info, all layers use
+    /// MoE when `num_local_experts > 0`.
+    pub fn layer_is_moe(&self, layer: u32) -> bool {
+        if !self.is_moe() {
+            return false;
+        }
+        if let Some(t) = self.layer_types.get(layer as usize) {
+            return t.starts_with("moe_");
+        }
+        // If layer_types doesn't distinguish MoE layers, all layers are MoE.
+        true
+    }
+
     /// Whether layer `i` uses full (global) attention.
     pub fn layer_is_global(&self, layer: u32) -> bool {
         if let Some(t) = self.layer_types.get(layer as usize) {
-            return t == "full_attention";
+            return t == "full_attention" || t == "moe_full_attention";
         }
         // Gemma1/2/3 fallback: every Nth layer global; pattern ≤ 1 ⇒ all global.
         if self.sliding_window_pattern <= 1 {

@@ -8,6 +8,7 @@
 
 mod deepseek;
 mod gemma;
+mod gemma4_multimodal;
 mod llama;
 mod qwen_image_dit;
 mod qwen_image_vae;
@@ -16,6 +17,7 @@ mod siglip;
 
 pub use deepseek::DeepSeekConfig;
 pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
+pub use gemma4_multimodal::{Gemma4MultimodalConfig, MmProjectorConfig};
 pub use llama::LlamaConfig;
 pub use qwen_image_dit::QwenImageDitConfig;
 pub use qwen_image_vae::QwenImageVaeConfig;
@@ -38,6 +40,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone)]
 pub enum ModelConfig {
     Gemma(GemmaConfig),
+    /// Gemma 4 multimodal: SigLIP vision encoder + projector + text decoder.
+    Gemma4Multimodal(Gemma4MultimodalConfig),
     Llama(LlamaConfig),
     DeepSeek(DeepSeekConfig),
     Siglip(SiglipConfig),
@@ -71,15 +75,25 @@ impl ModelConfig {
                 "{} (only Gemma 3/4 are supported)",
                 mt
             ))),
-            "gemma3"
-            | "gemma3_text"
-            | "gemma4"
-            | "gemma4_text"
-            | "gemma4_unified"
-            | "gemma4_unified_text" => {
-                // Gemma3/4 multimodal nests the decoder under `text_config`.
+            "gemma3" | "gemma3_text" => {
+                // Gemma3 multimodal nests the decoder under `text_config`.
                 let sub = sub_config(&v, "text_config");
                 Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+            }
+            "gemma4" | "gemma4_text" | "gemma4_unified_text" => {
+                // Text-only Gemma 4 (or already inside a text_config).
+                let sub = sub_config(&v, "text_config");
+                Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+            }
+            "gemma4_unified" => {
+                // Gemma4 multimodal top-level: if vision_config is present,
+                // build the full multimodal composite; else text-only.
+                if v.get("vision_config").is_some() {
+                    Ok(ModelConfig::Gemma4Multimodal(serde_json::from_value(v)?))
+                } else {
+                    let sub = sub_config(&v, "text_config");
+                    Ok(ModelConfig::Gemma(serde_json::from_value(sub)?))
+                }
             }
             "llama" | "mistral" | "codellama" => Ok(ModelConfig::Llama(serde_json::from_value(v)?)),
             "deepseek" | "deepseek_v2" | "deepseek_v3" => {

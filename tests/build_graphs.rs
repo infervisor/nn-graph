@@ -640,3 +640,92 @@ fn qwen_vl_merger_uses_gelu() {
         g.count_ops(|o| matches!(o, nn_graph::Op::Act(nn_graph::ActKind::GeluTanh)));
     assert_eq!(gelu_tanh_count, 0, "unexpected GeluTanh op found");
 }
+
+#[test]
+fn glm_moe_dsa() {
+    // Scaled-down GLM-5.2: MLA + MoE + DSA indexer.
+    let cfg = r#"{
+        "model_type": "glm_moe_dsa",
+        "vocab_size": 1000,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "head_dim": 48,
+        "rms_norm_eps": 1e-5,
+        "q_lora_rank": 96,
+        "kv_lora_rank": 64,
+        "qk_head_dim": 64,
+        "qk_nope_head_dim": 48,
+        "qk_rope_head_dim": 16,
+        "v_head_dim": 64,
+        "rope_interleave": true,
+        "rope_parameters": { "rope_theta": 8000000.0, "rope_type": "default" },
+        "first_k_dense_replace": 1,
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+        "indexer_types": ["full", "full", "full", "shared"],
+        "index_head_dim": 32,
+        "index_n_heads": 4,
+        "index_topk": 64,
+        "index_skip_topk_offset": 3,
+        "num_nextn_predict_layers": 1,
+        "scoring_func": "sigmoid",
+        "torch_dtype": "bfloat16"
+    }"#;
+    let g = build_from_config_json(cfg).expect("build glm");
+    assert_fully_inferred(&g);
+
+    // Primary output: logits [B, S, vocab].
+    assert_eq!(output_shape_str(&g), "[B, S, 1000]");
+
+    // MoE layers 1,2,3 ⇒ 3 routers.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::MoeRouter { .. })),
+        3
+    );
+    // MLA broadcast of the shared rotary key: once per layer.
+    assert_eq!(
+        g.count_ops(|o| matches!(o, nn_graph::Op::Broadcast { .. })),
+        4
+    );
+    // Interleaved RoPE: 2 per layer (q + k) = 8 total.
+    let rope_count = g.count_ops(|o| matches!(o, nn_graph::Op::Rope { interleave: true, .. }));
+    assert_eq!(rope_count, 8);
+
+    // Multi-token prediction: 2 outputs total (main + 1 MTP head).
+    assert_eq!(g.outputs.len(), 2);
+}
+
+#[test]
+fn glm_architecture_detection() {
+    // Ensure architecture fallback works.
+    let cfg = r#"{
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "vocab_size": 500,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "head_dim": 32,
+        "q_lora_rank": 48,
+        "kv_lora_rank": 32,
+        "qk_head_dim": 40,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 8,
+        "v_head_dim": 32,
+        "n_routed_experts": 4,
+        "n_shared_experts": 0,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 64,
+        "first_k_dense_replace": 1
+    }"#;
+    let g = build_from_config_json(cfg).expect("build glm via architectures[]");
+    assert_fully_inferred(&g);
+    assert_eq!(output_shape_str(&g), "[B, S, 500]");
+}

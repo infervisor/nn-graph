@@ -12,6 +12,7 @@ pub mod config;
 mod deepseek;
 mod gemma;
 mod gemma4_multimodal;
+mod glm;
 mod llama;
 mod qwen_image_dit;
 mod qwen_image_vae;
@@ -61,6 +62,7 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
     let mut graph = match cfg {
         ModelConfig::Gemma(c) => gemma::build(c),
         ModelConfig::Gemma4Multimodal(c) => gemma4_multimodal::build(c),
+        ModelConfig::Glm(c) => glm::build(c),
         ModelConfig::Llama(c) => llama::build(c),
         ModelConfig::DeepSeek(c) => deepseek::build(c),
         ModelConfig::Siglip(c) => siglip::build(c),

@@ -131,7 +131,11 @@ impl Nn {
     }
 
     pub fn rope(&mut self, x: TensorId, dim: u32, theta: f32) -> TensorId {
-        self.emit(Op::Rope { dim, theta }, vec![x])
+        self.emit(Op::Rope { dim, theta, interleave: false }, vec![x])
+    }
+
+    pub fn rope_interleaved(&mut self, x: TensorId, dim: u32, theta: f32) -> TensorId {
+        self.emit(Op::Rope { dim, theta, interleave: true }, vec![x])
     }
 
     pub fn matmul(&mut self, a: TensorId, b: TensorId) -> TensorId {

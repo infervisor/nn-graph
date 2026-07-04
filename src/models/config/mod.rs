@@ -9,6 +9,7 @@
 mod deepseek;
 mod gemma;
 mod gemma4_multimodal;
+mod glm;
 mod llama;
 mod qwen_image_dit;
 mod qwen_image_vae;
@@ -18,6 +19,7 @@ mod siglip;
 pub use deepseek::DeepSeekConfig;
 pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
 pub use gemma4_multimodal::{Gemma4MultimodalConfig, MmProjectorConfig};
+pub use glm::GlmConfig;
 pub use llama::LlamaConfig;
 pub use qwen_image_dit::QwenImageDitConfig;
 pub use qwen_image_vae::QwenImageVaeConfig;
@@ -42,6 +44,8 @@ pub enum ModelConfig {
     Gemma(GemmaConfig),
     /// Gemma 4 multimodal: SigLIP vision encoder + projector + text decoder.
     Gemma4Multimodal(Gemma4MultimodalConfig),
+    /// GLM-5 MoE-DSA: MLA + MoE + Dense-Sparse Attention.
+    Glm(GlmConfig),
     Llama(LlamaConfig),
     DeepSeek(DeepSeekConfig),
     Siglip(SiglipConfig),
@@ -99,6 +103,9 @@ impl ModelConfig {
             "deepseek" | "deepseek_v2" | "deepseek_v3" => {
                 Ok(ModelConfig::DeepSeek(serde_json::from_value(v)?))
             }
+            "glm_moe_dsa" | "glm" | "glm4" => {
+                Ok(ModelConfig::Glm(serde_json::from_value(v)?))
+            }
             "siglip" | "siglip_vision_model" => {
                 let sub = sub_config(&v, "vision_config");
                 Ok(ModelConfig::Siglip(serde_json::from_value(sub)?))
@@ -131,6 +138,7 @@ fn model_type(v: &serde_json::Value) -> Option<String> {
     let mapped = match arch {
         a if a.starts_with("Gemma") => "gemma3",
         a if a.starts_with("DeepseekV3") || a.starts_with("DeepseekV2") => "deepseek_v3",
+        a if a.starts_with("GlmMoeDsa") || a.starts_with("Glm") => "glm_moe_dsa",
         a if a.starts_with("Siglip") => "siglip",
         a if a.starts_with("Qwen2_5_VL") => "qwen2_5_vl",
         a if a.starts_with("Qwen2VL") => "qwen2_vl",

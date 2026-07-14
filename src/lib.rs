@@ -27,6 +27,7 @@ pub mod infer;
 pub mod models;
 pub mod op;
 pub mod shape;
+pub mod gguf;
 
 pub use bind::Bindings;
 pub use builder::Nn;

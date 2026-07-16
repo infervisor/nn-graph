@@ -13,7 +13,9 @@ mod deepseek;
 mod gemma;
 mod gemma4_multimodal;
 mod glm;
+mod kimi;
 mod llama;
+mod qwen3;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -29,6 +31,8 @@ pub enum BuildError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Infer(#[from] InferError),
+    #[error("architecture does not support encoder build: {0}")]
+    EncoderUnsupported(&'static str),
 }
 
 /// Compile-time shape bucket. Text models keep batch/sequence symbolic and
@@ -63,12 +67,41 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         ModelConfig::Gemma(c) => gemma::build(c),
         ModelConfig::Gemma4Multimodal(c) => gemma4_multimodal::build(c),
         ModelConfig::Glm(c) => glm::build(c),
+        ModelConfig::Kimi(c) => kimi::build(c),
         ModelConfig::Llama(c) => llama::build(c),
+        ModelConfig::Qwen3(c) => qwen3::build(c),
         ModelConfig::DeepSeek(c) => deepseek::build(c),
         ModelConfig::Siglip(c) => siglip::build(c),
         ModelConfig::QwenVl(c) => qwen_vl::build(c),
         ModelConfig::QwenImageDit(c) => qwen_image_dit::build(c, bucket),
         ModelConfig::QwenImageVae(c) => qwen_image_vae::build(c, bucket),
+    };
+    infer_shapes(&mut graph)?;
+    Ok(graph)
+}
+
+/// Build a text model as an ENCODER: no lm_head, the final hidden states are
+/// the last graph output, with optional intermediate residual-stream taps
+/// (`taps` = layer indices, marked as outputs in order before the final
+/// hidden states). FLUX.2 taps three encoder layers; Z-Image uses `&[]`.
+pub fn build_encoder_graph(cfg: &ModelConfig, taps: &[u32]) -> Result<Graph, BuildError> {
+    let mut graph = match cfg {
+        ModelConfig::Llama(c) => llama::build_encoder(c, taps),
+        ModelConfig::Qwen3(c) => qwen3::build_encoder(c, taps),
+        other => {
+            return Err(BuildError::EncoderUnsupported(match other {
+                ModelConfig::Gemma(_) => "gemma",
+                ModelConfig::Gemma4Multimodal(_) => "gemma4_multimodal",
+                ModelConfig::Glm(_) => "glm",
+                ModelConfig::Kimi(_) => "kimi",
+                ModelConfig::DeepSeek(_) => "deepseek",
+                ModelConfig::Siglip(_) => "siglip",
+                ModelConfig::QwenVl(_) => "qwen_vl",
+                ModelConfig::QwenImageDit(_) => "qwen_image_dit",
+                ModelConfig::QwenImageVae(_) => "qwen_image_vae",
+                ModelConfig::Llama(_) | ModelConfig::Qwen3(_) => unreachable!(),
+            }))
+        }
     };
     infer_shapes(&mut graph)?;
     Ok(graph)
@@ -84,4 +117,61 @@ pub fn build_from_config_json(json: &str) -> Result<Graph, BuildError> {
 pub fn build_from_config_json_at(json: &str, bucket: &ShapeBucket) -> Result<Graph, BuildError> {
     let cfg = ModelConfig::from_json(json)?;
     build_graph(&cfg, bucket)
+}
+
+/// One sub-network of a multi-network pipeline checkpoint.
+#[derive(Debug, Clone)]
+pub struct PipelineNetwork {
+    /// Component name (diffusers directory name: "text_encoder",
+    /// "transformer", "vae", ...).
+    pub name: String,
+    pub config: ModelConfig,
+    /// `Some(taps)` builds this network as a text encoder (see
+    /// [`build_encoder_graph`]); `None` is the standard build.
+    pub encoder_taps: Option<Vec<u32>>,
+}
+
+/// A diffusers-style multi-network model (e.g. FLUX / Z-Image: text encoder +
+/// DiT + VAE). Each sub-network is built as its OWN graph — the downstream
+/// compiler emits an independent packet-program set per network, and the
+/// runtime pipeline sequences them.
+#[derive(Debug, Clone, Default)]
+pub struct PipelineConfig {
+    pub networks: Vec<PipelineNetwork>,
+}
+
+impl PipelineConfig {
+    /// Parse named `config.json` strings (one per component). Networks
+    /// default to the standard build; set `encoder_taps` on entries that
+    /// should build as encoders.
+    pub fn from_json_parts<'a>(
+        parts: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<PipelineConfig, ConfigError> {
+        let networks = parts
+            .into_iter()
+            .map(|(name, json)| {
+                Ok(PipelineNetwork {
+                    name: name.to_string(),
+                    config: ModelConfig::from_json(json)?,
+                    encoder_taps: None,
+                })
+            })
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+        Ok(PipelineConfig { networks })
+    }
+
+    /// Build every sub-network into its own shape-inferred graph, in
+    /// declaration order.
+    pub fn build_all(&self, bucket: &ShapeBucket) -> Result<Vec<(String, Graph)>, BuildError> {
+        self.networks
+            .iter()
+            .map(|n| {
+                let g = match &n.encoder_taps {
+                    Some(taps) => build_encoder_graph(&n.config, taps)?,
+                    None => build_graph(&n.config, bucket)?,
+                };
+                Ok((n.name.clone(), g))
+            })
+            .collect()
+    }
 }

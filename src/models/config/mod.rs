@@ -10,7 +10,9 @@ mod deepseek;
 mod gemma;
 mod gemma4_multimodal;
 mod glm;
+mod kimi;
 mod llama;
+mod qwen3;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -20,7 +22,9 @@ pub use deepseek::DeepSeekConfig;
 pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
 pub use gemma4_multimodal::{Gemma4MultimodalConfig, MmProjectorConfig};
 pub use glm::GlmConfig;
+pub use kimi::KimiConfig;
 pub use llama::LlamaConfig;
+pub use qwen3::Qwen3Config;
 pub use qwen_image_dit::QwenImageDitConfig;
 pub use qwen_image_vae::QwenImageVaeConfig;
 pub use qwen_vl::QwenVlVisionConfig;
@@ -46,7 +50,11 @@ pub enum ModelConfig {
     Gemma4Multimodal(Gemma4MultimodalConfig),
     /// GLM-5 MoE-DSA: MLA + MoE + Dense-Sparse Attention.
     Glm(GlmConfig),
+    /// Kimi K2 (Moonshot): MLA + MoE.
+    Kimi(KimiConfig),
     Llama(LlamaConfig),
+    /// Qwen3 / Qwen2.5: GQA + SwiGLU (dense).
+    Qwen3(Qwen3Config),
     DeepSeek(DeepSeekConfig),
     Siglip(SiglipConfig),
     QwenVl(QwenVlVisionConfig),
@@ -100,6 +108,8 @@ impl ModelConfig {
                 }
             }
             "llama" | "mistral" | "codellama" => Ok(ModelConfig::Llama(serde_json::from_value(v)?)),
+            "kimi" | "moonshot" => Ok(ModelConfig::Kimi(serde_json::from_value(v)?)),
+            "qwen3" | "qwen2_5" => Ok(ModelConfig::Qwen3(serde_json::from_value(v)?)),
             "deepseek" | "deepseek_v2" | "deepseek_v3" => {
                 Ok(ModelConfig::DeepSeek(serde_json::from_value(v)?))
             }
@@ -139,6 +149,9 @@ fn model_type(v: &serde_json::Value) -> Option<String> {
         a if a.starts_with("Gemma") => "gemma3",
         a if a.starts_with("DeepseekV3") || a.starts_with("DeepseekV2") => "deepseek_v3",
         a if a.starts_with("GlmMoeDsa") || a.starts_with("Glm") => "glm_moe_dsa",
+        a if a.starts_with("Kimi") || a.starts_with("Moonshot") => "kimi",
+        a if a.starts_with("Qwen3") => "qwen3",
+        a if a.starts_with("Qwen2.5") => "qwen2_5",
         a if a.starts_with("Siglip") => "siglip",
         a if a.starts_with("Qwen2_5_VL") => "qwen2_5_vl",
         a if a.starts_with("Qwen2VL") => "qwen2_vl",

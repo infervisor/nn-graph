@@ -10,6 +10,19 @@ use crate::Nn;
 use crate::{DType, Dim, Graph, TensorId};
 
 pub fn build(cfg: &LlamaConfig) -> Graph {
+    build_inner(cfg, None)
+}
+
+/// Build as a text ENCODER: no lm_head; the final RMSNorm'd hidden states
+/// `[B, S, H]` are the last output. `taps` lists layer indices whose
+/// residual-stream output is additionally marked as an output (in the given
+/// order, before the final hidden states) — FLUX.2-style multi-layer feature
+/// extraction. Pass `&[]` for last-hidden-state only.
+pub fn build_encoder(cfg: &LlamaConfig, taps: &[u32]) -> Graph {
+    build_inner(cfg, Some(taps))
+}
+
+fn build_inner(cfg: &LlamaConfig, encoder_taps: Option<&[u32]>) -> Graph {
     let dt = parse_dtype(cfg.torch_dtype.as_deref());
     let mut nn = Nn::new(dt, dt);
 
@@ -37,11 +50,27 @@ pub fn build(cfg: &LlamaConfig) -> Graph {
         let normed = nn.rmsnorm(&format!("{p}.post_attention_layernorm"), x, h, eps);
         let mlp = swiglu_mlp(&mut nn, &p, normed, h, cfg.intermediate_size);
         x = nn.add(residual, mlp);
+
+        if let Some(taps) = encoder_taps {
+            if taps.contains(&layer) {
+                nn.mark_output(x);
+            }
+        }
     }
     nn.end_block();
 
     x = nn.rmsnorm("norm", x, h, eps);
-    let logits = nn.linear("lm_head", x, h, cfg.vocab_size, false);
+    if encoder_taps.is_some() {
+        nn.mark_output(x);
+        return nn.finish();
+    }
+    let logits = if cfg.tie_word_embeddings {
+        // Tied: reuse the embedding table as lm_head weight (Llama 2, small models).
+        nn.linear("embed_tokens", x, h, cfg.vocab_size, false)
+    } else {
+        // Separate lm_head (Llama 3/3.1 8B+).
+        nn.linear("lm_head", x, h, cfg.vocab_size, false)
+    };
     nn.mark_output(logits);
     nn.finish()
 }

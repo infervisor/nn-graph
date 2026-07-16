@@ -23,6 +23,11 @@ pub struct LlamaConfig {
     pub rope_theta: f32,
     #[serde(default)]
     pub torch_dtype: Option<String>,
+    /// Whether the lm_head shares weights with the embedding table. Llama 2
+    /// and most smaller models tie; Llama 3/3.1 8B+ have a separate lm_head.
+    /// Defaults to `true` (HuggingFace convention).
+    #[serde(default = "default_tie")]
+    pub tie_word_embeddings: bool,
 }
 
 impl LlamaConfig {
@@ -47,4 +52,7 @@ fn default_eps() -> f32 {
 }
 fn default_rope_theta() -> f32 {
     10000.0
+}
+fn default_tie() -> bool {
+    true
 }

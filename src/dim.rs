@@ -171,6 +171,20 @@ impl Dim {
         self.substitute(values).as_static()
     }
 
+    /// `true` if the two dims are provably unequal for every positive
+    /// assignment of the symbols. Sound but incomplete: the difference must
+    /// be a nonzero polynomial whose coefficients all share one sign (each
+    /// monomial evaluates positive, so the difference cannot cancel to zero).
+    /// `B*256` vs `B*512` and `S` vs `S+128` are provably unequal; `S` vs `L`
+    /// or `B*256` vs `65536` are not (equal under some binding).
+    pub fn provably_ne(&self, other: &Dim) -> bool {
+        let d = self.sub(other);
+        if d.monomials.is_empty() {
+            return false; // identical polynomials
+        }
+        d.monomials.iter().all(|m| m.coeff > 0) || d.monomials.iter().all(|m| m.coeff < 0)
+    }
+
     /// Exact division by a static integer. Returns `None` if it does not divide
     /// every coefficient evenly (we never introduce rationals into shapes).
     pub fn div_static(&self, d: i64) -> Option<Dim> {
@@ -324,5 +338,30 @@ mod tests {
         assert_eq!(syms.display_dim(&s_kv), "128 + S");
         // (S+128) - 128 = S.
         assert_eq!(s_kv.sub(&Dim::stat(128)), s);
+    }
+
+    #[test]
+    fn provably_unequal() {
+        let mut syms = SymbolTable::new();
+        let b = Dim::sym(syms.intern("B"));
+        let s = Dim::sym(syms.intern("S"));
+        let l = Dim::sym(syms.intern("L"));
+
+        // Identical polynomials (canonicalized) are never provably unequal.
+        assert!(!b.mul(&s).provably_ne(&s.mul(&b)));
+        // Same variable, different coefficient: unequal for all B >= 1.
+        assert!(b.mul(&Dim::stat(256)).provably_ne(&b.mul(&Dim::stat(512))));
+        // S vs S+128: unequal.
+        assert!(s.provably_ne(&s.add(&Dim::stat(128))));
+        // Static vs static.
+        assert!(Dim::stat(4096).provably_ne(&Dim::stat(1024)));
+        // Different symbols: could be equal under some binding — not provable.
+        assert!(!s.provably_ne(&l));
+        // Symbolic vs static: B*256 == 65536 when B = 256 — not provable.
+        assert!(!b.mul(&Dim::stat(256)).provably_ne(&Dim::stat(65536)));
+        // Mixed-sign difference: 2B+4 vs 4B+2 (equal at B=1) — not provable.
+        let a = b.mul(&Dim::stat(2)).add(&Dim::stat(4));
+        let c = b.mul(&Dim::stat(4)).add(&Dim::stat(2));
+        assert!(!a.provably_ne(&c));
     }
 }

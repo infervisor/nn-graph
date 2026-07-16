@@ -152,7 +152,18 @@ impl Ctx<'_> {
                 // head dim (these differ for MLA, where qk_head_dim != v_head_dim).
                 self.expect_arity_range(inputs, 3, 4)?;
                 let q = self.input_shape(inputs, 0)?;
+                let k = self.input_shape(inputs, 1)?;
                 let v = self.input_shape(inputs, 2)?;
+                if q.rank() < 2 || k.rank() < 2 || v.rank() < 2 {
+                    return Err(self.err("attention q/k/v must have rank >= 2"));
+                }
+                // Q and K share the qk head dim (head counts may differ: GQA).
+                let (qd, kd) = (q.dim(q.rank() - 1), k.dim(k.rank() - 1));
+                if qd.provably_ne(kd) {
+                    return Err(
+                        self.err(format!("attention q/k head dim mismatch: {} vs {}", qd, kd))
+                    );
+                }
                 Ok(replace_last(&q, v.dim(v.rank() - 1).clone()))
             }
 
@@ -235,15 +246,14 @@ impl Ctx<'_> {
             Op::GroupNorm { .. } => self.input_shape(inputs, 0),
 
             Op::Reshape { shape } => {
-                // Trust the explicit target; validate element count when both
-                // sides are fully static.
+                // Trust the explicit target; reject when the element counts
+                // are provably unequal (covers static mismatches and symbolic
+                // ones like B*256 -> B*512; B*256 vs a static target is not
+                // provable and is trusted).
                 let x = self.input_shape(inputs, 0)?;
-                if let (Some(a), Some(b)) = (x.numel().as_static(), shape.numel().as_static()) {
-                    if a != b {
-                        return Err(
-                            self.err(format!("reshape changes element count: {} -> {}", a, b))
-                        );
-                    }
+                let (a, b) = (x.numel(), shape.numel());
+                if a.provably_ne(&b) {
+                    return Err(self.err(format!("reshape changes element count: {} -> {}", a, b)));
                 }
                 Ok(shape.clone())
             }
@@ -286,18 +296,40 @@ impl Ctx<'_> {
                     if s.rank() != first.rank() {
                         return Err(self.err("concat inputs differ in rank"));
                     }
+                    for d in 0..first.rank() {
+                        if d != ax && first.dim(d).provably_ne(s.dim(d)) {
+                            return Err(self.err(format!(
+                                "concat input {} axis {} mismatch: {} vs {}",
+                                i,
+                                d,
+                                first.dim(d),
+                                s.dim(d)
+                            )));
+                        }
+                    }
                     dims[ax] = dims[ax].add(s.dim(ax));
                 }
                 Ok(Shape::new(dims))
             }
 
-            Op::Slice {
-                axis,
-                start: _,
-                len,
-            } => {
+            Op::Slice { axis, start, len } => {
                 let x = self.input_shape(inputs, 0)?;
                 let ax = normalize_axis(self, *axis, x.rank())?;
+                // Bounds-check when everything is static (symbolic slices are
+                // validated at bind time by the consumer).
+                if let (Some(st), Some(ln), Some(d)) =
+                    (start.as_static(), len.as_static(), x.dim(ax).as_static())
+                {
+                    if st < 0 || ln < 0 || st + ln > d {
+                        return Err(self.err(format!(
+                            "slice out of bounds: [{}, {}) on axis {} of size {}",
+                            st,
+                            st + ln,
+                            ax,
+                            d
+                        )));
+                    }
+                }
                 let mut dims: SmallVec<[Dim; 4]> = x.dims().iter().cloned().collect();
                 dims[ax] = len.clone();
                 Ok(Shape::new(dims))

@@ -126,6 +126,14 @@ impl Nn {
         self.emit(Op::Elementwise(EwKind::Mul), vec![a, b])
     }
 
+    pub fn sub(&mut self, a: TensorId, b: TensorId) -> TensorId {
+        self.emit(Op::Elementwise(EwKind::Sub), vec![a, b])
+    }
+
+    pub fn div(&mut self, a: TensorId, b: TensorId) -> TensorId {
+        self.emit(Op::Elementwise(EwKind::Div), vec![a, b])
+    }
+
     pub fn scale(&mut self, x: TensorId, factor: f32) -> TensorId {
         self.emit(Op::Scale(factor), vec![x])
     }
